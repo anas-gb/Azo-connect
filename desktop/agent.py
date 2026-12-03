@@ -12,11 +12,6 @@ import sys
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
-if sys.platform != "win32":
-    raise SystemExit("The Azo Windows agent requires Windows.")
-
-USER32 = ctypes.WinDLL("user32", use_last_error=True)
-PUL = ctypes.POINTER(ctypes.c_ulong)
 ULONG_PTR = ctypes.c_size_t
 
 class MOUSEINPUT(ctypes.Structure):
@@ -35,8 +30,11 @@ class INPUTUNION(ctypes.Union):
 class INPUT(ctypes.Structure):
     _fields_ = [("type", ctypes.c_ulong), ("data", INPUTUNION)]
 
-USER32.SendInput.argtypes = [ctypes.c_uint, ctypes.POINTER(INPUT), ctypes.c_int]
-USER32.SendInput.restype = ctypes.c_uint
+USER32 = None
+if sys.platform == "win32":
+    USER32 = ctypes.WinDLL("user32", use_last_error=True)
+    USER32.SendInput.argtypes = [ctypes.c_uint, ctypes.POINTER(INPUT), ctypes.c_int]
+    USER32.SendInput.restype = ctypes.c_uint
 INPUT_MOUSE, INPUT_KEYBOARD = 0, 1
 MOVE, WHEEL = 0x0001, 0x0800
 BUTTONS = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010),
@@ -59,6 +57,11 @@ def boolean(value):
     if type(value) is not bool:
         raise ValueError("Expected boolean")
     return value
+
+def key_input(vk, down):
+    # Windows distinguishes navigation-cluster and right-hand modifier keys.
+    extended = vk in {33, 34, 35, 36, 37, 38, 39, 40, 45, 46, 163, 165}
+    return KEYBDINPUT(wVk=vk, dwFlags=(1 if extended else 0) | (0 if down else 2))
 
 def dispatch(msg, keys, buttons):
     kind = msg.get("type")
@@ -83,7 +86,7 @@ def dispatch(msg, keys, buttons):
     elif kind == "key":
         vk = integer(msg["vk"], 1, 254)
         down = boolean(msg["down"])
-        inject(key=KEYBDINPUT(wVk=vk, dwFlags=0 if down else 0x0002))
+        inject(key=key_input(vk, down))
         if down:
             keys.add(vk)
         else:
@@ -94,7 +97,7 @@ def dispatch(msg, keys, buttons):
 def release_all(keys, buttons):
     for vk in list(keys):
         try:
-            inject(key=KEYBDINPUT(wVk=vk, dwFlags=0x0002))
+            inject(key=key_input(vk, False))
         except OSError:
             logging.exception("Failed releasing key %s", vk)
     for button in list(buttons):
@@ -105,8 +108,11 @@ def release_all(keys, buttons):
     keys.clear()
     buttons.clear()
 
-async def handler(ws):
+ACTIVE = asyncio.Lock()
+
+async def handler(ws, pad=None):
     token = os.environ["AZO_TOKEN"]
+    owns_input = False
     keys, buttons = set(), set()
     try:
         raw = await asyncio.wait_for(ws.recv(), timeout=10)
@@ -115,8 +121,13 @@ async def handler(ws):
         if not isinstance(hello, dict) or hello.get("type") != "hello" or not isinstance(hello.get("token"), str) or not hmac.compare_digest(hello["token"], token):
             await ws.close(code=1008, reason="Authentication failed")
             return
+        if ACTIVE.locked():
+            await ws.close(code=1013, reason="PC already in use")
+            return
+        await ACTIVE.acquire()
+        owns_input = True
         logging.info("Authenticated client connected")
-        await ws.send(json.dumps({"type": "ready", "protocol": 1}))
+        await ws.send(json.dumps({"type": "ready", "protocol": 1, "gamepad": pad is not None}))
         async for raw in ws:
             try:
                 msg = json.loads(raw)
@@ -124,6 +135,9 @@ async def handler(ws):
                     raise ValueError("Expected JSON object")
                 if msg.get("type") == "ping":
                     await ws.send('{"type":"pong"}')
+                elif msg.get("type") == "gamepad" and pad is not None:
+                    from gamepad import update
+                    update(pad, msg)
                 else:
                     dispatch(msg, keys, buttons)
             except (ValueError, KeyError, TypeError, OSError, json.JSONDecodeError) as exc:
@@ -132,17 +146,27 @@ async def handler(ws):
         pass
     finally:
         release_all(keys, buttons)
+        if owns_input:
+            try:
+                if pad is not None:
+                    pad.reset()
+                    pad.update()
+            finally:
+                ACTIVE.release()
         logging.info("Client disconnected")
 
-async def main():
+async def main(tls=None, pad=None):
+    if USER32 is None:
+        raise SystemExit("The input receiver requires Windows.")
     token = os.environ.get("AZO_TOKEN", "")
     if len(token) < 24:
         raise SystemExit("Set AZO_TOKEN to a random secret of at least 24 characters.")
     host = os.environ.get("AZO_HOST", "127.0.0.1")
     port = int(os.environ.get("AZO_PORT", "8765"))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    logging.warning("EXPERIMENTAL: plain WebSocket transport, use trusted networks only")
-    async with serve(handler, host, port, max_size=4096, max_queue=16, ping_interval=20, ping_timeout=20):
+    if tls is None:
+        logging.warning("EXPERIMENTAL: plain WebSocket transport, use trusted networks only")
+    async with serve(lambda ws: handler(ws, pad), host, port, ssl=tls, max_size=4096, max_queue=16, ping_interval=20, ping_timeout=20):
         logging.info("Azo Connect listening on %s:%d (press Ctrl+C to quit)", host, port)
         await asyncio.Future()
 
