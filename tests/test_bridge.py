@@ -7,8 +7,9 @@ import os
 import ssl
 import sys
 import tempfile
+import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
@@ -75,3 +76,24 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([events[i].kwargs["mouse"].dwFlags for i in (1, 3)], [2, 4])
         next_ws = await self.attach(self.token)
         self.assertEqual(json.loads(await next_ws.recv())["type"], "ready")
+
+class GamepadTest(unittest.TestCase):
+    def test_snapshot_and_invalid_axis(self):
+        from gamepad import update
+        pad = Mock()
+        backend = types.SimpleNamespace(XUSB_BUTTON=types.SimpleNamespace(XUSB_GAMEPAD_A=1))
+        state = dict(buttons=["a"], lx=0, ly=-0.5, rx=0, ry=1, lt=0.1, rt=0.5)
+        with patch.dict(sys.modules, vgamepad=backend):
+            update(pad, state)
+            pad.press_button.assert_called_once_with(1)
+            pad.left_joystick_float.assert_called_once_with(0, -0.5)
+            pad.right_trigger_float.assert_called_once_with(0.5)
+            pad.update.assert_called_once()
+            with self.assertRaises(ValueError):
+                update(pad, {**state, "lt": -1})
+            pad.reset.assert_called_once()
+
+    def test_extended_key_release_matches_press(self):
+        for vk in (37, 46, 163, 165):
+            self.assertEqual(agent.key_input(vk, True).dwFlags, 1)
+            self.assertEqual(agent.key_input(vk, False).dwFlags, 3)

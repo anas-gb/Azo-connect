@@ -2,6 +2,9 @@ name: Build Android bridge
 on:
   push:
     paths: ['android/**', 'desktop/**', 'tests/**', '.github/workflows/android-bridge.yml']
+  pull_request:
+    branches: [main]
+    paths: ['android/**', 'desktop/**', 'tests/**', '.github/workflows/android-bridge.yml']
   workflow_dispatch:
 permissions:
   contents: read

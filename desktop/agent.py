@@ -58,6 +58,11 @@ def boolean(value):
         raise ValueError("Expected boolean")
     return value
 
+def key_input(vk, down):
+    # Windows distinguishes navigation-cluster and right-hand modifier keys.
+    extended = vk in {33, 34, 35, 36, 37, 38, 39, 40, 45, 46, 163, 165}
+    return KEYBDINPUT(wVk=vk, dwFlags=(1 if extended else 0) | (0 if down else 2))
+
 def dispatch(msg, keys, buttons):
     kind = msg.get("type")
     if kind == "move":
@@ -81,7 +86,7 @@ def dispatch(msg, keys, buttons):
     elif kind == "key":
         vk = integer(msg["vk"], 1, 254)
         down = boolean(msg["down"])
-        inject(key=KEYBDINPUT(wVk=vk, dwFlags=0 if down else 0x0002))
+        inject(key=key_input(vk, down))
         if down:
             keys.add(vk)
         else:
@@ -92,7 +97,7 @@ def dispatch(msg, keys, buttons):
 def release_all(keys, buttons):
     for vk in list(keys):
         try:
-            inject(key=KEYBDINPUT(wVk=vk, dwFlags=0x0002))
+            inject(key=key_input(vk, False))
         except OSError:
             logging.exception("Failed releasing key %s", vk)
     for button in list(buttons):
