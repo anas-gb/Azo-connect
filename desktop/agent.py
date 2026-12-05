@@ -35,7 +35,17 @@ if sys.platform == "win32":
     USER32 = ctypes.WinDLL("user32", use_last_error=True)
     USER32.SendInput.argtypes = [ctypes.c_uint, ctypes.POINTER(INPUT), ctypes.c_int]
     USER32.SendInput.restype = ctypes.c_uint
+    USER32.GetForegroundWindow.argtypes = []
+    USER32.GetForegroundWindow.restype = ctypes.c_void_p
+    USER32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    USER32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+    USER32.GetKeyboardLayout.argtypes = [ctypes.c_ulong]
+    USER32.GetKeyboardLayout.restype = ctypes.c_void_p
+    USER32.MapVirtualKeyExW.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p]
+    USER32.MapVirtualKeyExW.restype = ctypes.c_uint
 INPUT_MOUSE, INPUT_KEYBOARD = 0, 1
+KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE = 0x01, 0x02, 0x08
+MAPVK_VK_TO_VSC_EX = 4
 MOVE, WHEEL = 0x0001, 0x0800
 BUTTONS = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010),
            "middle": (0x0020, 0x0040)}
@@ -58,10 +68,26 @@ def boolean(value):
         raise ValueError("Expected boolean")
     return value
 
-def key_input(vk, down):
-    # Windows distinguishes navigation-cluster and right-hand modifier keys.
+def mapped_scan_code(vk):
+    window = USER32.GetForegroundWindow()
+    thread = USER32.GetWindowThreadProcessId(window, None) if window else 0
+    layout = USER32.GetKeyboardLayout(thread)
+    return USER32.MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, layout)
+
+def key_press(vk):
+    scan = mapped_scan_code(vk)
+    prefix, code = divmod(scan, 256)
+    if code and prefix in (0, 0xE0):
+        flags = KEYEVENTF_SCANCODE
+        if prefix == 0xE0:
+            flags |= KEYEVENTF_EXTENDEDKEY
+        return KEYBDINPUT(wScan=code, dwFlags=flags)
+    # Keep virtual-key semantics for unmapped keys and E1 sequences such as Pause.
     extended = vk in {33, 34, 35, 36, 37, 38, 39, 40, 45, 46, 163, 165}
-    return KEYBDINPUT(wVk=vk, dwFlags=(1 if extended else 0) | (0 if down else 2))
+    return KEYBDINPUT(wVk=vk, dwFlags=KEYEVENTF_EXTENDEDKEY if extended else 0)
+
+def key_release(press):
+    return KEYBDINPUT(wVk=press.wVk, wScan=press.wScan, dwFlags=press.dwFlags | KEYEVENTF_KEYUP)
 
 def dispatch(msg, keys, buttons):
     kind = msg.get("type")
@@ -86,18 +112,23 @@ def dispatch(msg, keys, buttons):
     elif kind == "key":
         vk = integer(msg["vk"], 1, 254)
         down = boolean(msg["down"])
-        inject(key=key_input(vk, down))
+        # Keep repeats and release on the original scan code across focus/layout changes.
+        press = keys.get(vk)
+        if press is None:
+            press = key_press(vk)
         if down:
-            keys.add(vk)
+            inject(key=press)
+            keys[vk] = press
         else:
-            keys.discard(vk)
+            inject(key=key_release(press))
+            keys.pop(vk, None)
     else:
         raise ValueError("Unsupported input event")
 
 def release_all(keys, buttons):
-    for vk in list(keys):
+    for vk, press in keys.items():
         try:
-            inject(key=key_input(vk, False))
+            inject(key=key_release(press))
         except OSError:
             logging.exception("Failed releasing key %s", vk)
     for button in list(buttons):
@@ -113,7 +144,7 @@ ACTIVE = asyncio.Lock()
 async def handler(ws, pad=None):
     token = os.environ["AZO_TOKEN"]
     owns_input = False
-    keys, buttons = set(), set()
+    keys, buttons = {}, set()
     try:
         raw = await asyncio.wait_for(ws.recv(), timeout=10)
         hello = json.loads(raw)

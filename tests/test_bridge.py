@@ -55,6 +55,7 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
                 self.fail("Untrusted PC accepted")
 
     async def test_exclusive_session_hold_release_and_reconnect(self):
+        self.enterContext(patch.object(agent, "mapped_scan_code", return_value=0x11))
         ws = await self.attach(self.token)
         self.assertEqual(json.loads(await ws.recv())["type"], "ready")
         other = await self.attach(self.token)
@@ -71,8 +72,8 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
             while self.inject.call_count < 4:
                 await asyncio.sleep(0.01)
         events = self.inject.call_args_list
-        self.assertEqual([(events[i].kwargs["key"].wVk, events[i].kwargs["key"].dwFlags)
-                          for i in (0, 2)], [(87, 0), (87, 2)])
+        self.assertEqual([(events[i].kwargs["key"].wScan, events[i].kwargs["key"].dwFlags)
+                          for i in (0, 2)], [(0x11, 0x08), (0x11, 0x0a)])
         self.assertEqual([events[i].kwargs["mouse"].dwFlags for i in (1, 3)], [2, 4])
         next_ws = await self.attach(self.token)
         self.assertEqual(json.loads(await next_ws.recv())["type"], "ready")
@@ -93,7 +94,30 @@ class GamepadTest(unittest.TestCase):
                 update(pad, {**state, "lt": -1})
             pad.reset.assert_called_once()
 
-    def test_extended_key_release_matches_press(self):
-        for vk in (37, 46, 163, 165):
-            self.assertEqual(agent.key_input(vk, True).dwFlags, 1)
-            self.assertEqual(agent.key_input(vk, False).dwFlags, 3)
+
+class KeyboardTest(unittest.TestCase):
+    def test_repeat_and_keyup_reuse_first_scan(self):
+        keys, buttons = {}, set()
+        with patch.object(agent, "mapped_scan_code", side_effect=[0xE04B, 0x1E]) as mapping, \
+                patch.object(agent, "inject") as inject:
+            for down in (True, True, False):
+                agent.dispatch({"type": "key", "vk": 37, "down": down}, keys, buttons)
+        mapping.assert_called_once_with(37)
+        inputs = [call.kwargs["key"] for call in inject.call_args_list]
+        self.assertEqual([(k.wVk, k.wScan, k.dwFlags) for k in inputs],
+                         [(0, 0x4B, 0x09), (0, 0x4B, 0x09), (0, 0x4B, 0x0B)])
+        self.assertFalse(keys)
+
+    def test_unmapped_and_e1_keys_keep_virtual_key(self):
+        for vk, scan, flags in ((19, 0xE11D, 0), (166, 0, 0), (163, 0, 1)):
+            with self.subTest(vk=vk), patch.object(agent, "mapped_scan_code", return_value=scan):
+                press = agent.key_press(vk)
+                release = agent.key_release(press)
+                self.assertEqual((press.wVk, press.wScan, press.dwFlags), (vk, 0, flags))
+                self.assertEqual((release.wVk, release.wScan, release.dwFlags), (vk, 0, flags | 2))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows keyboard layout API")
+    def test_native_mapping_for_space_and_right_control(self):
+        for vk, scan, flags in ((32, 0x39, 0x08), (163, 0x1D, 0x09)):
+            press = agent.key_press(vk)
+            self.assertEqual((press.wVk, press.wScan, press.dwFlags), (0, scan, flags))
